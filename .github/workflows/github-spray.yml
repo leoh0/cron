@@ -2,34 +2,102 @@ name: github-spray
 
 on:
   schedule:
-  - cron: '1 15 * * *'
+    - cron: '1 15 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: github-spray
+  cancel-in-progress: false
 
 jobs:
-  update:
+  auth:
+    if: github.repository == 'leoh0/cron' && github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
-    - name: Delete old repo
-      run: |
-        curl -s -S -n -XDELETE \
-          -H "Authorization: token ${{ secrets.GithubToken }}" \
-          "https://api.github.com/repos/leoh0/d"
-    - name: Create new repo
-      run: |
-        curl -s -S -f -n -XPOST \
-          -d "{\"name\": \"d\", \"private\": true}" \
-          -H "Authorization: token ${{ secrets.GithubToken }}" \
-          "https://api.github.com/user/repos"
-    - name: Get date
-      run: |
-        echo "##[set-output name=date;]$(env TZ=Asia/Seoul date '+%x')"
-      id: date
-    - name: Update repository
-      uses: docker://leoh0/github-spray:master
-      env:
-        USERNAME: Eohyung Lee
-        USEREMAIL: liquidnuker@gmail.com
-        GITHUB_URL: github.com
-        GITHUB_USER: leoh0
-        GITHUB_TOKEN: ${{ secrets.GithubToken }}
-      with:
-        args: -t ${{ steps.date.outputs.date }} --multiplier 30 --push --origin https://github.com/leoh0/d.git
+      - name: Verify GitHub token (read only)
+        shell: bash
+        env:
+          API_TOKEN: ${{ secrets.GithubToken }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$API_TOKEN" ]]; then
+            echo '::error::The GithubToken secret is not available.'
+            exit 1
+          fi
+          headers="$(mktemp)"
+          trap 'rm -f "$headers"' EXIT
+          login="$(curl --disable --silent --show-error --fail --max-time 30 --dump-header "$headers" --header "Authorization: Bearer $API_TOKEN" --header 'Accept: application/vnd.github+json' https://api.github.com/user | jq -er '.login')"
+          if [[ "$login" != leoh0 ]]; then
+            echo '::error::Token did not authenticate as the expected owner.'
+            exit 1
+          fi
+          scopes="$(awk 'tolower($1) == "x-oauth-scopes:" { $1=""; gsub(/[[:space:]]/, ""); print }' "$headers" | tail -n 1)"
+          case ",$scopes," in *,repo,*) ;; *) echo '::error::Cannot verify scope to create a private repository.'; exit 1;; esac
+          case ",$scopes," in *,delete_repo,*) ;; *) echo '::error::Cannot verify scope to delete the scratch repository.'; exit 1;; esac
+          echo 'GitHub authentication and required classic scopes verified.'
+
+  update:
+    needs: auth
+    if: github.repository == 'leoh0/cron' && github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Re-create the designated private scratch repository
+        shell: bash
+        env:
+          API_TOKEN: ${{ secrets.GithubToken }}
+        run: |
+          set -euo pipefail
+          : "${API_TOKEN:?The GithubToken secret is not available.}"
+          target='https://api.github.com/repos/leoh0/d'
+          api() {
+            curl --disable --silent --show-error --max-time 30 \
+              --header "Authorization: Bearer $API_TOKEN" \
+              --header 'Accept: application/vnd.github+json' "$@"
+          }
+          response="$(mktemp)"
+          trap 'rm -f "$response"' EXIT
+          status="$(api --output "$response" --write-out '%{http_code}' "$target")"
+          case "$status" in
+            200)
+              if ! jq -e '.full_name == "leoh0/d" and .private == true and .fork == false and .archived == false and .permissions.admin == true' "$response" >/dev/null; then
+                echo "::error::Refusing to delete a repository that does not match the expected private scratch repository."
+                exit 1
+              fi
+              status="$(api --output "$response" --write-out '%{http_code}' --request DELETE "$target")"
+              if [[ "$status" != 204 ]]; then
+                echo "::error::Scratch-repository removal failed (HTTP $status)."
+                exit 1
+              fi
+              ;;
+            404) ;;
+            *)
+              echo "::error::Scratch-repository lookup failed (HTTP $status)."
+              exit 1
+              ;;
+          esac
+          status="$(api --output "$response" --write-out '%{http_code}' --request POST \
+            --header 'Content-Type: application/json' --data '{"name":"d","private":true}' \
+            'https://api.github.com/user/repos')"
+          if [[ "$status" != 201 ]] || ! jq -e '.full_name == "leoh0/d" and .private == true and .fork == false and .archived == false' "$response" >/dev/null; then
+            echo "::error::Scratch-repository creation could not be verified (HTTP $status)."
+            exit 1
+          fi
+          echo 'Verified fresh private scratch repository.'
+
+      - name: Get date
+        id: date
+        shell: bash
+        run: printf 'date=%s\n' "$(TZ=Asia/Seoul date '+%x')" >> "$GITHUB_OUTPUT"
+
+      - name: Update repository
+        uses: docker://leoh0/github-spray:master
+        env:
+          USERNAME: Eohyung Lee
+          USEREMAIL: liquidnuker@gmail.com
+          GITHUB_URL: github.com
+          GITHUB_USER: leoh0
+          GITHUB_TOKEN: ${{ secrets.GithubToken }}
+        with:
+          args: -t ${{ steps.date.outputs.date }} --multiplier 30 --push --origin https://github.com/leoh0/d.git
