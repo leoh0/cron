@@ -1,0 +1,29 @@
+name: GitHub authentication check
+
+on:
+  push:
+    branches: [codex/github-spray-auth-check]
+
+permissions: {}
+
+jobs:
+  auth:
+    if: github.repository == 'leoh0/cron' && github.ref == 'refs/heads/codex/github-spray-auth-check'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify existing GitHub token (read only)
+        shell: bash
+        env:
+          API_TOKEN: ${{ secrets.GithubToken }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$API_TOKEN" ]]; then
+            echo '::error::The GithubToken secret is not available.'
+            exit 1
+          fi
+          login="$(curl --disable --silent --show-error --fail --max-time 30 --header "Authorization: Bearer $API_TOKEN" --header 'Accept: application/vnd.github+json' https://api.github.com/user | jq -er '.login')"
+          if [[ "$login" != leoh0 ]]; then
+            echo '::error::Token did not authenticate as the expected owner.'
+            exit 1
+          fi
+          echo 'GitHub read-only authentication succeeded.'
