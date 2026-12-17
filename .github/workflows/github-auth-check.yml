@@ -21,9 +21,19 @@ jobs:
             echo '::error::The GithubToken secret is not available.'
             exit 1
           fi
-          login="$(curl --disable --silent --show-error --fail --max-time 30 --header "Authorization: Bearer $API_TOKEN" --header 'Accept: application/vnd.github+json' https://api.github.com/user | jq -er '.login')"
+          headers="$(mktemp)"
+          trap 'rm -f "$headers"' EXIT
+          login="$(curl --disable --silent --show-error --fail --max-time 30 --dump-header "$headers" --header "Authorization: Bearer $API_TOKEN" --header 'Accept: application/vnd.github+json' https://api.github.com/user | jq -er '.login')"
           if [[ "$login" != leoh0 ]]; then
             echo '::error::Token did not authenticate as the expected owner.'
             exit 1
           fi
-          echo 'GitHub read-only authentication succeeded.'
+          scopes="$(awk 'tolower($1) == "x-oauth-scopes:" { $1=""; gsub(/[[:space:]]/, ""); print }' "$headers" | tail -n 1)"
+          case ",$scopes," in *,repo,*) ;; *) echo '::error::Cannot verify scope to create a private repository.'; exit 1;; esac
+          case ",$scopes," in *,delete_repo,*) ;; *) echo '::error::Cannot verify scope to delete the scratch repository.'; exit 1;; esac
+          curl --disable --silent --show-error --fail --max-time 30 \
+            --header "Authorization: Bearer $API_TOKEN" \
+            --header 'Accept: application/vnd.github+json' \
+            https://api.github.com/repos/leoh0/d |
+            jq -e '.full_name == "leoh0/d" and .private == true and .fork == false and .archived == false and .permissions.admin == true' >/dev/null
+          echo 'Authenticated as expected owner; required classic scopes verified and scratch repository is private and accessible.'
